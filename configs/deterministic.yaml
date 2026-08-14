@@ -1,0 +1,31 @@
+data:
+  dataset_path: /scratch/victornasc/next-day-wildfire-spread
+  input_features: [elevation, th, vs, tmmn, tmmx, sph, pr, pdsi, NDVI, population, erc, PrevFireMask]
+  target_feature: FireMask
+  image_size: 64
+  split_mode: random
+  data_split: [0.8, 0.1, 0.1]
+  uncertain_as_background: false
+  clip: true
+  augment: false
+  num_workers: 8
+
+model:
+  name: deterministic
+  encoder_name: resnet18
+  architectures: [UNet, UNetPlusPlus, SegFormer, MAnet, FPN, PSPNet, LinkNet, DeepLabV3, DeepLabV3Plus]
+
+training:
+  batch_size: 64
+  epochs: 200
+  lr: 1.0e-4
+  pos_weight: 3.0
+  bce_weight: 0.7
+  dice_weight: 0.3
+  monitor: mAP
+  patience: 10
+
+run:
+  seed: 42
+  device: cuda:1
+  output_path: /scratch/victornasc/results
