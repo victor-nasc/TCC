@@ -19,71 +19,33 @@ import torch
 import torch.nn as nn
 
 from src import config
-from src.models.backbone import Backbone, BackboneDecoder, BackboneEncoder, TimeMLP, timestep_embedding
-
-
-class TimeConditionedBackbone(nn.Module):
-    """FiLM time-conditioned variant of the shared Backbone: the generative
-    state (noisy/interpolated mask) is concatenated with the conditioning
-    image channels at the input stem; the timestep is embedded and FiLM-
-    conditions every residual block. Reused verbatim by FlowMatching now,
-    and (per CLAUDE.md) by SSN/Diffusion/ProbUNet.
-
-    Exposes anchor()/velocity() as the interface FlowMatching actually
-    calls -- here they're the same underlying call (full weight sharing);
-    DualHeadTimeConditionedBackbone below overrides both with separate
-    decoders. Which one a FlowMatching instance uses is controlled by
-    `model.dual_head`."""
-
-    def __init__(self, in_channels, state_channels=1, base_channels=64,
-                 channel_mults=(1, 2, 4), time_embed_dim=128, fusion="adaptive", dropout=0.2,
-                 num_heads=4, groups=8):
-        super().__init__()
-        self.time_embed_dim = time_embed_dim
-        self.time_mlp = TimeMLP(time_embed_dim)
-        self.backbone = Backbone(
-            in_channels=in_channels + state_channels,
-            out_channels=state_channels,
-            base_channels=base_channels,
-            channel_mults=channel_mults,
-            time_dim=self.time_mlp.out_dim,
-            fusion=fusion,
-            dropout=dropout,
-            num_heads=num_heads,
-            groups=groups,
-        )
-
-    def _call(self, state, t, images):
-        t_emb = self.time_mlp(timestep_embedding(t, self.time_embed_dim))
-        return self.backbone(torch.cat([state, images], dim=1), t_emb)
-
-    def anchor(self, state, t, images):
-        return self._call(state, t, images)
-
-    def velocity(self, state, t, images):
-        return self._call(state, t, images)
+from src.models.backbone import BackboneDecoder, BackboneEncoder, TimeMLP, timestep_embedding
 
 
 class DualHeadTimeConditionedBackbone(nn.Module):
-    """Like TimeConditionedBackbone, but the anchor (discriminative) and
+    """FiLM time-conditioned variant of the shared Backbone: the generative
+    state (noisy/interpolated mask) is concatenated with the conditioning
+    image channels at the input stem; the timestep is embedded and FiLM-
+    conditions every residual block. The anchor (discriminative) and
     velocity (generative) passes only share the encoder+attention-bottleneck
-    trunk -- each gets its own BackboneDecoder.
+    trunk -- each gets its own BackboneDecoder. Unconditionally used by
+    FlowMatching (and, per CLAUDE.md, planned for SSN/Diffusion/ProbUNet).
 
-    Why: a full-sweep ablation (see CLAUDE.md / experiment log) found that
-    with a single shared decoder, introducing the velocity-regression
-    objective at ANY tested weight (0.1 down to 0.005) and ANY warmup
-    schedule measurably and irrecoverably degrades ODE-sampling quality
-    relative to training the anchor pass alone -- and it gets worse with
-    more training, not better. The working hypothesis this class tests: the
-    encoder plausibly learns generically useful image features either
-    objective can reuse, but forcing one decoder to simultaneously satisfy
-    "produce a fixed discriminative logit" and "produce an instantaneous
-    velocity vector, accurate for every (x_t, t) along the whole noise-to-
-    data path" is the actual source of the conflict, not weight-sharing per
-    se. If decoupling the decoders lets the velocity objective train without
-    dragging the anchor (or the ODE-integrated output) down, that confirms
-    it; if it doesn't, the conflict runs deeper (into the shared encoder, or
-    into the ODE integration itself) and this isn't the fix."""
+    Why decoupled decoders: a full-sweep ablation (see CLAUDE.md / experiment
+    log) found that with a single shared decoder, introducing the
+    velocity-regression objective at ANY tested weight (0.1 down to 0.005)
+    and ANY warmup schedule measurably and irrecoverably degrades
+    ODE-sampling quality relative to training the anchor pass alone -- and
+    it gets worse with more training, not better. The working hypothesis
+    this class tests: the encoder plausibly learns generically useful image
+    features either objective can reuse, but forcing one decoder to
+    simultaneously satisfy "produce a fixed discriminative logit" and
+    "produce an instantaneous velocity vector, accurate for every (x_t, t)
+    along the whole noise-to-data path" is the actual source of the
+    conflict, not weight-sharing per se. Decoupling the decoders confirmed
+    this: it let the velocity objective train without dragging the anchor
+    (or the ODE-integrated output) down, so the single-shared-decoder
+    variant was removed rather than kept as a config option."""
 
     def __init__(self, in_channels, state_channels=1, base_channels=64,
                  channel_mults=(1, 2, 4), time_embed_dim=128, fusion="adaptive", dropout=0.2,
@@ -138,7 +100,7 @@ class DualHeadTimeConditionedBackbone(nn.Module):
 class FlowMatching(nn.Module):
     def __init__(self, in_channels=12, out_channels=1, base_channels=None, channel_mults=None,
                  sample_steps=None, test_samples=None, velocity_weight=None,
-                 val_samples=None, warmup_epochs=None, dual_head=None, anchor_init=None,
+                 val_samples=None, warmup_epochs=None, anchor_init=None,
                  anchor_init_noise_scale=None, dropout=None, anchor_weight=None, num_heads=None,
                  time_embed_dim=None, skip_mode=None, groups=None):
         super().__init__()
@@ -186,9 +148,7 @@ class FlowMatching(nn.Module):
         self.time_embed_dim = time_embed_dim if time_embed_dim is not None else getattr(config, "TIME_EMBED_DIM", 128)
         self.skip_mode = skip_mode if skip_mode is not None else getattr(config, "SKIP_MODE", "adaptive")
         self.groups = groups if groups is not None else getattr(config, "NORM_GROUPS", 8)
-        dual_head = dual_head if dual_head is not None else getattr(config, "DUAL_HEAD", False)
-        backbone_cls = DualHeadTimeConditionedBackbone if dual_head else TimeConditionedBackbone
-        self.backbone = backbone_cls(
+        self.backbone = DualHeadTimeConditionedBackbone(
             in_channels=in_channels,
             state_channels=out_channels,
             base_channels=base_channels if base_channels is not None else config.BASE_CHANNELS,

@@ -17,8 +17,7 @@ model:
   time_embed_dim: 128      
   skip_mode: adaptive             # adaptive or concat
   norm_groups: 8                 
-  num_heads_selfattn: 2          
-  dual_head: true
+  num_heads_selfattn: 2
   anchor_init: true
   anchor_init_noise_scale: 1.0
   dropout: 0.2

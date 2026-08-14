@@ -211,9 +211,8 @@ class Backbone(nn.Module):
     """Residual U-Net-style encoder/decoder with a self-attention bottleneck
     and adaptive skip fusion: a single BackboneEncoder + BackboneDecoder
     pair. `time_dim` is None for a plain (untimed) backbone, or an embedding
-    size to FiLM-condition every residual block on -- TimeConditionedBackbone
-    (flow.py) is the time-conditioned variant reused verbatim by every
-    generative UQ model."""
+    size to FiLM-condition every residual block on -- DualHeadTimeConditionedBackbone
+    (flow.py) is the time-conditioned, dual-decoder variant used by FlowMatching."""
 
     def __init__(
         self,
