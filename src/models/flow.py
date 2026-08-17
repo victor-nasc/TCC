@@ -118,7 +118,10 @@ class FlowMatching(nn.Module):
         # point estimate still trails the anchor's own quality. The noise
         # term is still what gives sample_probs() its diversity -- without
         # it every trajectory starts from the same deterministic point and
-        # collapses to zero variance (see _sample_x0's docstring).
+        # collapses to zero variance (see _sample_x0's docstring). See
+        # _sample_x0's docstring for a squashed-domain variant that was
+        # tried and measurably regressed val mAP/AUROC/calibration/
+        # uncertainty-AUROC -- not used.
         self.anchor_init = anchor_init if anchor_init is not None else getattr(config, "ANCHOR_INIT", False)
         self.anchor_init_noise_scale = (
             anchor_init_noise_scale if anchor_init_noise_scale is not None
@@ -212,7 +215,25 @@ class FlowMatching(nn.Module):
         by a different route. `anchor_logits` can be passed in to reuse an
         already-computed anchor pass (training_step already has one; the
         sampling loops in forward()/sample_probs() compute it once and
-        reuse it across every sample rather than recomputing per-sample)."""
+        reuse it across every sample rather than recomputing per-sample).
+
+        Tried squashing this to 2*sigmoid(anchor_logits)-1 (matching x1's
+        [-1, 1] domain, on the theory that unbounded logits drift the
+        source's scale out of step with the target as training
+        progresses). Measurably worse on every headline metric in an
+        apples-to-apples run (configs/flow_matching.yaml, otherwise
+        identical): val mAP 0.545->0.525, test AP 0.543->0.522, test AUROC
+        0.954->0.914, ECE/Brier/NLL all worse, and -- worst for a UQ model
+        -- uncertainty AUROC against the dataset's own uncertain-pixel
+        labels dropped from 0.584 (better than chance) to 0.455 (worse
+        than chance). Leading hypothesis: raw logits give large |x1 - x0|
+        targets exactly where the anchor is confidently wrong, and MSE on
+        the velocity loss implicitly upweights those pixels -- free hard-
+        example mining that the bounded version throws away by saturating
+        confident-but-wrong and confident-and-right anchors to nearly the
+        same x0. Reverted; keep x0 = anchor_logits.detach() unless a future
+        change re-tests this with evidence, not just the scale-matching
+        argument alone."""
         B, H, W = images.shape[0], images.shape[2], images.shape[3]
         if self.anchor_init:
             if anchor_logits is None:

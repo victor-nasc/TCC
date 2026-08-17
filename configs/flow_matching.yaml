@@ -31,7 +31,7 @@ model:
 training:
   batch_size: 64
   epochs: 200
-  lr: 5.0e-5
+  lr: 1.0e-4
   pos_weight: 10.0
   bce_weight: 0.7
   dice_weight: 0.3
