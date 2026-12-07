@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import yaml
@@ -8,18 +9,11 @@ import random
 DEFAULT_CONFIG_PATH = "configs/deterministic.yaml"
 CACHE_VERSION = "v2"
 
-default_protocol = {
-    "split_mode": "official",
-    "clip": True,
-    "uncertain_as_background": False,
-}
-
 CONFIG_PATH = None
 CONFIG_NAME = None
 
 OUTPUT_DIR = None
 CHECKPOINT_DIR = None
-LOG_DIR = None
 PRED_DIR = None
 CACHE_DIR = None
 
@@ -42,23 +36,18 @@ def _flatten(d, out):
     return out
 
 
-def _uses_default_protocol():
-    return (
-        SPLIT_MODE == default_protocol["split_mode"]
-        and CLIP == default_protocol["clip"]
-        and UNCERTAIN_AS_BACKGROUND == default_protocol["uncertain_as_background"]
-    )
+def _cache_key(module):
+    parts = [
+        module.DATASET_PATH, module.SPLIT_MODE, str(module.IMAGE_SIZE),
+        ",".join(module.INPUT_FEATURES), module.TARGET_FEATURE,
+    ]
+    if module.SPLIT_MODE == "random":
+        parts += [",".join(str(f) for f in module.DATA_SPLIT), str(module.SPLIT_SEED)]
+    return hashlib.md5("|".join(parts).encode()).hexdigest()[:12]
 
 
 def load(path=None):
-    """Loads one YAML run config into this module's globals.
-
-    Both entry points (train.py, evaluate.py) call this first.
-    Nested YAML sections are flattened into flat, uppercased module globals
-    (config.BATCH_SIZE, config.DEVICE, ...) so call sites never touch the
-    raw YAML dict.
-    """
-    global CONFIG_PATH, CONFIG_NAME, OUTPUT_DIR, CHECKPOINT_DIR, LOG_DIR, PRED_DIR, CACHE_DIR
+    global CONFIG_PATH, CONFIG_NAME, OUTPUT_DIR, CHECKPOINT_DIR, PRED_DIR, CACHE_DIR
 
     path = path or DEFAULT_CONFIG_PATH
     with open(path, "r") as f:
@@ -68,6 +57,8 @@ def load(path=None):
     for key, value in _flatten(raw, {}).items():
         setattr(module, key, value)
 
+    module.SPLIT_SEED = raw["data"].get("split_seed", module.SEED)
+
     CONFIG_PATH = path
     CONFIG_NAME = os.path.splitext(os.path.basename(path))[0]
 
@@ -76,19 +67,16 @@ def load(path=None):
 
     run_dir = os.path.join(module.OUTPUT_PATH, CONFIG_NAME)
     CHECKPOINT_DIR = os.path.join(run_dir, "checkpoints")
-    LOG_DIR = os.path.join(run_dir, "logs")
     PRED_DIR = os.path.join(run_dir, "predictions")
 
-    shared_cache = os.path.join(module.OUTPUT_PATH, "cache")
-    CACHE_DIR = shared_cache if _uses_default_protocol() else os.path.join(shared_cache, CONFIG_NAME)
+    CACHE_DIR = os.path.join(module.OUTPUT_PATH, "cache", _cache_key(module))
 
     OUTPUT_DIR = run_dir
-    for d in (OUTPUT_DIR, CHECKPOINT_DIR, LOG_DIR, PRED_DIR, CACHE_DIR):
+    for d in (OUTPUT_DIR, CHECKPOINT_DIR, CACHE_DIR):
         os.makedirs(d, exist_ok=True)
 
     module.OUTPUT_DIR = OUTPUT_DIR
     module.CHECKPOINT_DIR = CHECKPOINT_DIR
-    module.LOG_DIR = LOG_DIR
     module.PRED_DIR = PRED_DIR
     module.CACHE_DIR = CACHE_DIR
 

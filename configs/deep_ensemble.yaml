@@ -1,0 +1,38 @@
+data:
+  dataset_path: /scratch/victornasc/next-day-wildfire-spread
+  input_features: [elevation, th, vs, tmmn, tmmx, sph, pr, pdsi, NDVI, population, erc, PrevFireMask]
+  target_feature: FireMask
+  image_size: 64
+  split_mode: random
+  data_split: [0.8, 0.1, 0.1]
+  uncertain_as_background: false
+  clip: true
+  augment: false
+  num_workers: 8
+
+model:
+  name: deep_ensemble
+  base_channels: 64
+  channel_mults: [1, 2, 4]
+  skip_mode: adaptive
+  attention: true
+  norm_groups: 8
+  num_heads_selfattn: 2
+  dropout: 0.2
+  num_members: 5
+
+training:
+  batch_size: 64
+  epochs: 200
+  lr: 1.0e-4
+  pos_weight: 10.0
+  bce_weight: 0.7
+  dice_weight: 0.3
+  monitor: iou
+  patience: 15
+
+run:
+  seed: 42
+  device: cuda:0
+  output_path: /scratch/victornasc/results
+  do_test: true

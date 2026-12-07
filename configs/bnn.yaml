@@ -11,22 +11,18 @@ data:
   num_workers: 8
 
 model:
-  name: flow_matching
+  name: bnn
   base_channels: 64
   channel_mults: [1, 2, 4]
-  time_embed_dim: 128      
-  skip_mode: adaptive             # adaptive or concat
-  norm_groups: 8                 
+  skip_mode: adaptive
+  attention: true
+  norm_groups: 8
   num_heads_selfattn: 2
-  anchor_init: true
-  anchor_init_noise_scale: 1.0
-  dropout: 0.2
-  sample_steps: 10
-  test_samples: 10
+  dropout: 0.0
+  prior_sigma: 1.0
+  kl_weight: 0.1
+  test_samples: 64
   val_samples: 4
-  velocity_weight: 1.0
-  anchor_weight: 1.0
-  warmup_epochs: 20
 
 training:
   batch_size: 64
@@ -35,10 +31,11 @@ training:
   pos_weight: 10.0
   bce_weight: 0.7
   dice_weight: 0.3
-  monitor: mAP
+  monitor: iou
   patience: 15
 
 run:
   seed: 42
-  device: cuda:1
+  device: cuda:0
   output_path: /scratch/victornasc/results
+  do_test: false

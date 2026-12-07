@@ -1,17 +1,12 @@
-"""Threshold optimization + full test-set evaluation (segmentation metrics
-+ UQ report). Runs standalone against already-trained checkpoints
-(python evaluate.py -c <config> [--model Name|all]), or is called by
-train.py right after each model finishes training.
-"""
-
 import argparse
+import json
 import os
+import time
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 import torch
 from sklearn.metrics import (
     average_precision_score,
@@ -19,29 +14,33 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
+from thop import profile as thop_profile
+from thop.vision.calc_func import calculate_conv2d_flops
 from torch.utils.data import DataLoader
 
 from src import config
 from src.data.data import get_datasets
 from src.models import all_model_names, build_model
+from src.models.bayesian_backbone import BayesianConv2d
 from src.training import metrics as metrics_mod
+from src.tta import tta_samples
 
-# Short tag used for each generative model's own sample_probs() UQ source,
-# both in report keys and in saved figure filenames (e.g. "..._flow.png").
-NATIVE_TAG = {"FlowMatching": "flow", "Diffusion": "diffusion", "SSN": "ssn", "ProbUNet": "probunet"}
+NATIVE_TAG = {"SSN": "ssn", "ProbUNet": "probunet", "BNN": "bnn", "SWAG": "swag", "MCDropout": "mcdropout",
+              "DeepEnsemble": "ensemble"}
 
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("-c", "--config", default=None, help="Path to a config YAML (default: configs/deterministic.yaml)")
-    p.add_argument("--model", default="all", help="A registered model name, or 'all'")
-    p.add_argument("--save-predictions", action="store_true",
-                   help="Also save each model's per-image test probs/preds to an .npz in PRED_DIR")
+    p.add_argument("-c", "--config", default=None)
+    p.add_argument("--model", default="all")
+    p.add_argument("--save-predictions", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--tta", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--output-dir", default=None)
     return p.parse_args()
 
 
-def _figures_dir():
-    d = os.path.join(config.LOG_DIR, "figures")
+def _figures_dir(pred_dir):
+    d = os.path.join(pred_dir, "figures")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -58,45 +57,42 @@ def _predict_probs(model, loader, device):
 
 
 def optimize_threshold(model, val_loader, device):
-    """F1-optimal probability threshold on val: searches the full PR curve
-    (every distinct probability value in val, not a fixed grid)."""
     probs, targets = _predict_probs(model, val_loader, device)
     p, t = metrics_mod.flatten_valid(probs.numpy(), targets.numpy())
 
     precision, recall, thresh = precision_recall_curve(t, p)
     f1_scores = 2 * precision * recall / (precision + recall + 1e-12)
-    if len(thresh) == 0:
-        return 0.5, 0.0
     best_idx = int(np.nanargmax(f1_scores[:-1]))
     return float(thresh[best_idx]), float(f1_scores[best_idx])
 
 
-# --------------------------------------------------------------------------
-# Calibration
-# --------------------------------------------------------------------------
 
 def _ece(p, t, n_bins=15):
     edges = np.linspace(0, 1, n_bins + 1)
-    n = len(p)
-    ece = 0.0
+    gaps = []
     for i in range(n_bins):
         lo, hi = edges[i], edges[i + 1]
         mask = (p >= lo) & (p <= hi if i == n_bins - 1 else p < hi)
         if mask.sum() == 0:
             continue
-        ece += (mask.sum() / n) * abs(t[mask].mean() - p[mask].mean())
-    return float(ece)
+        gaps.append(abs(t[mask].mean() - p[mask].mean()))
+    return float(np.mean(gaps)) if gaps else float("nan")
 
 
 def _ace(p, t, n_bins=15):
-    """Adaptive calibration error: equal-count (not equal-width) bins."""
-    order = np.argsort(p)
-    p_sorted, t_sorted = p[order], t[order]
-    errors = []
-    for bp, bt in zip(np.array_split(p_sorted, n_bins), np.array_split(t_sorted, n_bins)):
-        if len(bp) > 0:
-            errors.append(abs(bt.mean() - bp.mean()))
-    return float(np.mean(errors)) if errors else float("nan")
+    per_class = []
+    for cls in (0, 1):
+        mask = t == cls
+        if mask.sum() == 0:
+            continue
+        order = np.argsort(p[mask])
+        p_sorted, t_sorted = p[mask][order], t[mask][order]
+        gaps = [abs(bt.mean() - bp.mean())
+                for bp, bt in zip(np.array_split(p_sorted, n_bins), np.array_split(t_sorted, n_bins))
+                if len(bp) > 0]
+        if gaps:
+            per_class.append(np.mean(gaps))
+    return float(np.mean(per_class)) if per_class else float("nan")
 
 
 def _brier(p, t):
@@ -109,8 +105,6 @@ def _nll(p, t, eps=1e-6):
 
 
 def _crps_ensemble(samples, t):
-    """NRG estimator: CRPS = E|X - y| - 0.5*E|X - X'| for iid ensemble
-    members X, X' -- reduces to the Brier score when there's only 1 sample."""
     S = samples.shape[0]
     if S == 1:
         return _brier(samples[0], t)
@@ -122,34 +116,46 @@ def _crps_ensemble(samples, t):
     return float(np.mean(term1 - 0.5 * term2))
 
 
-def _reliability_diagram(p, t, path, n_bins=15):
-    edges = np.linspace(0, 1, n_bins + 1)
-    centers, accs = [], []
-    for i in range(n_bins):
+def _reliability_bins(p, t, n_bins=15):
+    pos = p[t == 1]
+    if pos.size == 0:
+        edges = np.linspace(0, 1, n_bins + 1)
+    else:
+        edges = np.quantile(pos, np.linspace(0, 1, n_bins + 1))
+        edges[0], edges[-1] = 0.0, 1.0
+        edges = np.unique(edges)
+    centers, accs, counts = [], [], []
+    for i in range(len(edges) - 1):
         lo, hi = edges[i], edges[i + 1]
-        mask = (p >= lo) & (p <= hi if i == n_bins - 1 else p < hi)
-        if mask.sum() == 0:
+        mask = (p >= lo) & (p <= hi if i == len(edges) - 2 else p < hi)
+        n = int(mask.sum())
+        if n == 0:
             continue
-        centers.append(p[mask].mean())
-        accs.append(t[mask].mean())
+        centers.append(float(p[mask].mean()))
+        accs.append(float(t[mask].mean()))
+        counts.append(n)
+    return centers, accs, counts
+
+
+def _reliability_diagram(p, t, path, n_bins=15):
+    centers, accs, counts = _reliability_bins(p, t, n_bins)
+    total = sum(counts) if counts else 1
+    sizes = [20 + 480 * np.sqrt(c / total) for c in counts]
     fig, ax = plt.subplots(figsize=(5, 5))
     ax.plot([0, 1], [0, 1], "k--", label="Perfect calibration")
-    ax.plot(centers, accs, "o-", label="Model")
+    ax.plot(centers, accs, "-", color="tab:blue", lw=1, zorder=1)
+    ax.scatter(centers, accs, s=sizes, color="tab:blue", label="Model (size = bin population)", zorder=2)
     ax.set_xlabel("Predicted probability")
     ax.set_ylabel("Observed frequency")
+    ax.set_xlim(-0.05, 1.05)
+    ax.set_ylim(-0.05, 1.05)
     ax.legend()
     fig.savefig(path, dpi=100, bbox_inches="tight")
     plt.close(fig)
 
 
-# --------------------------------------------------------------------------
-# Sparsification / risk-coverage
-# --------------------------------------------------------------------------
 
 def _sparsification(p, t, u, path, fractions=None):
-    """Removes the most-uncertain pixels progressively and tracks mean
-    squared error over the remaining pixels. AUSE is the area between this
-    curve and the oracle curve (sorted by true error instead)."""
     error = (p - t) ** 2
     fractions = np.linspace(0, 0.95, 20) if fractions is None else fractions
 
@@ -198,15 +204,14 @@ def _risk_coverage(image_uncertainty, image_error, path):
     return aurc, e_aurc
 
 
-# --------------------------------------------------------------------------
-# Ensemble diagnostics (real ensembles only: native sampling)
-# --------------------------------------------------------------------------
 
 def _rank_histogram(samples, t, path):
-    """samples: (S, N); t: (N,) in {0,1}. rank = count of samples <= y, per
-    pixel -- a well-calibrated ensemble gives a roughly uniform histogram."""
     S = samples.shape[0]
-    ranks = (samples <= t[None, :]).sum(axis=0)
+    draws = (np.random.rand(*samples.shape) < samples).astype(np.int64)
+    truth = t[None, :]
+    lower = (draws < truth).sum(axis=0)
+    ties = (draws == truth).sum(axis=0)
+    ranks = lower + np.floor(np.random.rand(t.shape[0]) * (ties + 1)).astype(np.int64)
     hist, _ = np.histogram(ranks, bins=np.arange(S + 2) - 0.5)
     expected = hist.mean()
     chi2 = float(np.sum((hist - expected) ** 2 / max(expected, 1e-8)))
@@ -236,24 +241,35 @@ def _spread_skill(samples, t, path):
     return ratio
 
 
-def _uncertain_pixel_agreement(u, raw_targets):
-    """Does the model's predictive uncertainty line up with pixels the
-    dataset itself marked -1 (uncertain, excluded from every other metric)?"""
-    is_uncertain = (raw_targets == -1).astype(np.int64)
+def _uncertain_pixel_pr(u, probs, raw_targets, threshold, path):
+    is_uncertain = raw_targets == -1
+    preds = probs >= threshold
+    correct = preds == (raw_targets == 1)
+    keep = is_uncertain | correct
+    y = is_uncertain[keep].astype(np.int64)
+    scores = u[keep]
+
     ratio = float(is_uncertain.mean())
-    if is_uncertain.max() == is_uncertain.min():
+    if y.max() == y.min():
         return float("nan"), float("nan"), ratio
-    return float(roc_auc_score(is_uncertain, u)), float(average_precision_score(is_uncertain, u)), ratio
+
+    auroc = float(roc_auc_score(y, scores))
+    aupr = float(average_precision_score(y, scores))
+
+    precision, recall, _ = precision_recall_curve(y, scores)
+    fig, ax = plt.subplots(figsize=(5, 5))
+    ax.plot(recall, precision)
+    ax.set_xlabel("Recall")
+    ax.set_ylabel("Precision")
+    ax.set_title("Uncertainty-Noise PR (uncertain pixels)")
+    fig.savefig(path, dpi=100, bbox_inches="tight")
+    plt.close(fig)
+
+    return auroc, aupr, ratio
 
 
-# --------------------------------------------------------------------------
-# Per-source UQ report
-# --------------------------------------------------------------------------
 
 def _report_source(model_name, tag, probs, samples, targets, threshold, figures_dir):
-    """probs: (N,1,H,W) point-estimate (mean over samples if an ensemble is
-    available, else the single naive forward pass). samples: (S,N,1,H,W) or
-    None for the naive (non-ensemble) source."""
     raw_targets = targets.numpy()
     p_flat, t_flat = metrics_mod.flatten_valid(probs.numpy(), raw_targets)
 
@@ -281,8 +297,9 @@ def _report_source(model_name, tag, probs, samples, targets, threshold, figures_
 
     _reliability_diagram(p_flat, t_flat, os.path.join(figures_dir, f"reliability_{model_name}_{tag}.png"))
 
-    out["uncertainty_auroc"], out["uncertainty_aupr"], out["uncertain_pixel_ratio"] = \
-        _uncertain_pixel_agreement(uncertainty.reshape(-1), raw_targets.reshape(-1))
+    out["uncertainty_auroc"], out["uncertainty_aupr"], out["uncertain_pixel_ratio"] = _uncertain_pixel_pr(
+        uncertainty.reshape(-1), probs.numpy().reshape(-1), raw_targets.reshape(-1), threshold,
+        os.path.join(figures_dir, f"un_pr_{model_name}_{tag}.png"))
 
     out["ause"] = _sparsification(
         p_flat, t_flat, u_flat, os.path.join(figures_dir, f"sparsification_{model_name}_{tag}.png"))
@@ -291,13 +308,6 @@ def _report_source(model_name, tag, probs, samples, targets, threshold, figures_
     image_uncertainty = torch.as_tensor(uncertainty).mean(dim=(1, 2, 3)).numpy()
     out["aurc"], out["e_aurc"] = _risk_coverage(
         image_uncertainty, image_error, os.path.join(figures_dir, f"risk_coverage_{model_name}_{tag}.png"))
-
-    fig, ax = plt.subplots(figsize=(5, 4))
-    ax.hist(u_flat, bins=50)
-    ax.set_xlabel("Predictive uncertainty")
-    ax.set_ylabel("Pixel count")
-    fig.savefig(os.path.join(figures_dir, f"uncertainty_dist_{model_name}_{tag}.png"), dpi=100, bbox_inches="tight")
-    plt.close(fig)
 
     if samples is not None and samples.shape[0] > 1:
         s_np = samples.reshape(samples.shape[0], -1).numpy()
@@ -310,41 +320,61 @@ def _report_source(model_name, tag, probs, samples, targets, threshold, figures_
             s_np[:, valid_mask], t_np[valid_mask],
             os.path.join(figures_dir, f"spread_skill_{model_name}_{tag}.png"))
 
-    fig, axes = plt.subplots(1, min(4, probs.shape[0]), figsize=(4 * min(4, probs.shape[0]), 4))
-    axes = np.atleast_1d(axes)
-    for i, ax in enumerate(axes):
-        ax.imshow(uncertainty[i, 0], cmap="viridis")
-        ax.set_title(f"sample {i}")
-        ax.axis("off")
-    fig.savefig(os.path.join(figures_dir, f"uncertainty_samples_{model_name}_{tag}.png"), dpi=100, bbox_inches="tight")
-    plt.close(fig)
-
     return out
 
 
-# --------------------------------------------------------------------------
-# Full test-set evaluation
-# --------------------------------------------------------------------------
 
-def _save_predictions(model_name, probs, threshold):
-    """Persist the test-set point estimate (probs) and its thresholded mask to
-    an .npz in PRED_DIR -- the standalone-inference output formerly produced by
-    predict.py, now folded into evaluate.py behind --save-predictions. Uses the
-    F1-optimal threshold evaluate already computed on val (predict.py used a
-    fixed 0.5 you had to pass in)."""
+def _bayesian_conv2d_ops(m, x, y):
+    ops = calculate_conv2d_flops(
+        input_size=list(x[0].shape), output_size=list(y.shape),
+        kernel_size=list(m.weight_mu.shape), groups=1, bias=True)
+    m.total_ops += 2 * ops
+
+
+@torch.no_grad()
+def _flops_g(model, device):
+    dummy = torch.zeros(1, len(config.INPUT_FEATURES), config.IMAGE_SIZE, config.IMAGE_SIZE, device=device)
+    macs, _ = thop_profile(model, inputs=(dummy,), custom_ops={BayesianConv2d: _bayesian_conv2d_ops},
+                            verbose=False)
+    return float(macs) / 1e9
+
+
+@torch.no_grad()
+def _inference_time_ms(model, loader, device, n_reps=20, warmup=5):
+    image = next(iter(loader))[0][:1].to(device)
+    sync = device.type == "cuda"
+    for _ in range(warmup):
+        model(image)
+    if sync:
+        torch.cuda.synchronize()
+    times = []
+    for _ in range(n_reps):
+        t0 = time.perf_counter()
+        model(image)
+        if sync:
+            torch.cuda.synchronize()
+        times.append((time.perf_counter() - t0) * 1000)
+    return float(np.median(times))
+
+
+
+def _save_predictions(model_name, probs, threshold, pred_dir):
     preds = (probs >= threshold).float()
-    out_path = os.path.join(config.PRED_DIR, f"{model_name}_test_predictions.npz")
+    os.makedirs(pred_dir, exist_ok=True)
+    out_path = os.path.join(pred_dir, f"{model_name}_test_predictions.npz")
     np.savez(out_path, probs=probs.numpy(), preds=preds.numpy(), threshold=threshold)
-    print(f"Predictions saved to {out_path}")
+    print(f"Predicoes salvas em {out_path}")
 
 
-def evaluate_test(model, model_name, test_loader, device, threshold, save_predictions=False):
+def evaluate_test(model, model_name, test_loader, device, threshold, save_predictions=True, tta=True,
+                   pred_dir=None, ckpt_path=None):
+    pred_dir = pred_dir or config.PRED_DIR
     model.eval()
-    figures_dir = _figures_dir()
+    figures_dir = _figures_dir(pred_dir)
 
     probs, targets = _predict_probs(model, test_loader, device)
     if save_predictions:
-        _save_predictions(model_name, probs, threshold)
+        _save_predictions(model_name, probs, threshold, pred_dir)
     raw_targets = targets.numpy()
     p_flat, t_flat = metrics_mod.flatten_valid(probs.numpy(), raw_targets)
 
@@ -368,21 +398,25 @@ def evaluate_test(model, model_name, test_loader, device, threshold, save_predic
     plt.close(fig)
 
     row = {"Model": model_name, "Best Threshold": threshold}
-    row["Test Loss"] = float(np.nan)  # test loss isn't recomputed here; segmentation metrics are
+    row["Test Loss"] = float(np.nan)
     for key, value in seg.items():
         row[f"Test {_titleize(key)}"] = value
 
-    sources = {"naive": (probs, None)}
+    row["Model Size MB"] = os.path.getsize(ckpt_path) / 1e6
+    row["FLOPs G"] = _flops_g(model, device)
+    row["Inference Time Ms"] = _inference_time_ms(model, test_loader, device)
 
     if hasattr(model, "sample_probs"):
         tag = NATIVE_TAG.get(model_name, "native")
-        sources[tag] = _collect_native(model, test_loader, device)
+        sources = {tag: _collect_native(model, test_loader, device)}
+    else:
+        sources = {"naive": (probs, None)}
+
+    if tta:
+        sources["tta"] = _collect_tta(model, test_loader, device)
 
     for tag, (source_probs, source_samples) in sources.items():
-        if tag == "naive":
-            out = _report_source(model_name, "naive", probs, None, targets, threshold, figures_dir)
-        else:
-            out = _report_source(model_name, tag, source_probs, source_samples, targets, threshold, figures_dir)
+        out = _report_source(model_name, tag, source_probs, source_samples, targets, threshold, figures_dir)
         for key, value in out.items():
             row[f"Test {_titleize(key)} ({tag})"] = value
 
@@ -391,7 +425,7 @@ def evaluate_test(model, model_name, test_loader, device, threshold, save_predic
 
 _ACRONYMS = {
     "ap", "iou", "asd", "fss", "ece", "ace", "nll", "crps",
-    "auroc", "aupr", "aucpr", "ause", "aurc", "chi2",
+    "auroc", "aupr", "ause", "aurc", "chi2",
 }
 
 
@@ -405,19 +439,30 @@ def _collect_native(model, loader, device):
     for images, _ in loader:
         images = images.to(device)
         all_samples.append(model.sample_probs(images).cpu())
-    # each element: (S, B, 1, H, W) -> concat along batch dim
     samples = torch.cat(all_samples, dim=1)
     return samples.mean(dim=0), samples
 
 
-def write_summary(rows):
+@torch.no_grad()
+def _collect_tta(model, loader, device):
+    all_samples = []
+    for images, _ in loader:
+        images = images.to(device)
+        all_samples.append(tta_samples(model, images).cpu())
+    samples = torch.cat(all_samples, dim=1)
+    return samples.mean(dim=0), samples
+
+
+def write_summary(rows, pred_dir=None):
     if not rows:
         return
-    df = pd.DataFrame(rows)
-    path = os.path.join(config.LOG_DIR, "summary.csv")
-    df.to_csv(path, index=False)
-    print(f"Summary written to {path}")
-    for _, row in df.iterrows():
+    pred_dir = pred_dir or config.PRED_DIR
+    os.makedirs(pred_dir, exist_ok=True)
+    path = os.path.join(pred_dir, "summary.json")
+    with open(path, "w") as f:
+        json.dump(rows, f, indent=2)
+    print(f"Resumo salvo em {path}")
+    for row in rows:
         print()
         print(f"--- {row['Model']} ---")
         for key, value in row.items():
@@ -439,24 +484,26 @@ def main():
     test_loader = DataLoader(test_ds, batch_size=config.BATCH_SIZE, shuffle=False, num_workers=config.NUM_WORKERS)
 
     model_names = all_model_names() if args.model == "all" else [args.model]
+    pred_dir = args.output_dir or config.PRED_DIR
+    if args.output_dir:
+        print(f"Salvando em {pred_dir}")
 
     rows = []
     for name in model_names:
         ckpt_path = os.path.join(config.CHECKPOINT_DIR, f"{name}_best.pt")
-        if not os.path.exists(ckpt_path):
-            print(f"Skipping {name}: no checkpoint at {ckpt_path}")
-            continue
         model = build_model(name).to(device)
         checkpoint = torch.load(ckpt_path, map_location=device)
         model.load_state_dict(checkpoint["model_state"])
+        model.eval()
 
         threshold, val_f1 = optimize_threshold(model, val_loader, device)
-        print(f"BEST THRESHOLD : {threshold:.4f} (val F1 {val_f1:.4f})")
+        print(f"Best threshold: {threshold:.4f} (val F1 {val_f1:.4f})")
         row = evaluate_test(model, name, test_loader, device, threshold,
-                            save_predictions=args.save_predictions)
+                            save_predictions=args.save_predictions, tta=args.tta, pred_dir=pred_dir,
+                            ckpt_path=ckpt_path)
         rows.append(row)
 
-    write_summary(rows)
+    write_summary(rows, pred_dir=pred_dir)
 
 
 if __name__ == "__main__":

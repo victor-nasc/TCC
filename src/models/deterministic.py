@@ -1,33 +1,18 @@
-"""SMP baseline registry. Which architectures are trained and which encoder
-backbone they share both come from config (`smp.encoder_name` / `smp.architectures`
--- see configs/deterministic.yaml)."""
+import torch
+import torch.nn as nn
 
-import segmentation_models_pytorch as smp
-
-from src import config
-
-_SMP_CLASSES = {
-    "UNet": smp.Unet,
-    "UNetPlusPlus": smp.UnetPlusPlus,
-    "SegFormer": smp.Segformer,
-    "MAnet": smp.MAnet,
-    "FPN": smp.FPN,
-    "PSPNet": smp.PSPNet,
-    "LinkNet": smp.Linknet,
-    "DeepLabV3": smp.DeepLabV3,
-    "DeepLabV3Plus": smp.DeepLabV3Plus,
-}
+from src.models.backbone import Backbone
 
 
-def all_model_names():
-    return list(config.ARCHITECTURES)
+class DeterministicBackbone(nn.Module):
+    def __init__(self, in_channels=12, out_channels=1):
+        super().__init__()
+        self.backbone = Backbone(in_channels, out_channels)
 
+    def training_step(self, images, masks, criterion):
+        logits = self.backbone(images)
+        loss, components = criterion(logits, masks)
+        return loss, components, torch.sigmoid(logits.detach())
 
-def build_model(name, in_channels=12, out_channels=1):
-    assert name in config.ARCHITECTURES
-    return _SMP_CLASSES[name](
-        encoder_name=config.ENCODER_NAME,
-        encoder_weights=None,
-        in_channels=in_channels,
-        classes=out_channels,
-    )
+    def forward(self, images):
+        return self.backbone(images)

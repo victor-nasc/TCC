@@ -12,20 +12,26 @@ data:
 
 model:
   name: deterministic
-  encoder_name: resnet18
-  architectures: [UNet, UNetPlusPlus, SegFormer, MAnet, FPN, PSPNet, LinkNet, DeepLabV3, DeepLabV3Plus]
+  base_channels: 64
+  channel_mults: [1, 2, 4]
+  skip_mode: adaptive
+  attention: true
+  norm_groups: 8
+  num_heads_selfattn: 2
+  dropout: 0.2
 
 training:
   batch_size: 64
   epochs: 200
   lr: 1.0e-4
-  pos_weight: 3.0
+  pos_weight: 10.0
   bce_weight: 0.7
   dice_weight: 0.3
-  monitor: mAP
-  patience: 10
+  monitor: iou
+  patience: 15
 
 run:
   seed: 42
-  device: cuda:1
+  device: cuda:0
   output_path: /scratch/victornasc/results
+  do_test: false

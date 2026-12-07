@@ -1,6 +1,5 @@
 torch>=2.1
 torchmetrics>=1.4
-segmentation-models-pytorch>=0.3.3
 numpy>=1.24
 pyyaml>=6.0
 tqdm>=4.65
@@ -9,3 +8,4 @@ scipy>=1.11
 pandas>=2.0
 matplotlib>=3.7
 tensorboard>=2.14
+thop>=0.1.1

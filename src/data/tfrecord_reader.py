@@ -1,11 +1,3 @@
-"""Hand-rolled TFRecord + protobuf tf.train.Example parser.
-
-Reads the Next Day Wildfire Spread dataset's TFRecord shards directly,
-without a TensorFlow dependency. Only the wire-format subset actually used
-by tf.train.Example is implemented (varint tags, packed FloatList/Int64List,
-unpacked BytesList) -- this is not a general protobuf parser.
-"""
-
 import gzip
 import struct
 
@@ -74,7 +66,6 @@ def _parse_bytes_list(buf):
 
 
 def _parse_feature(buf):
-    """tf.train.Feature: a oneof of bytes_list / float_list / int64_list."""
     pos, n = 0, len(buf)
     while pos < n:
         field_number, wire_type, pos = _read_tag(buf, pos)
@@ -89,7 +80,6 @@ def _parse_feature(buf):
 
 
 def _parse_map_entry(buf):
-    """tf.train.Features.feature map entry: {key: string, value: Feature}."""
     pos, n = 0, len(buf)
     key, value = None, None
     while pos < n:
@@ -115,7 +105,6 @@ def _parse_features(buf):
 
 
 def parse_example(buf):
-    """Parses a serialized tf.train.Example into {feature_name: np.ndarray}."""
     pos, n = 0, len(buf)
     while pos < n:
         field_number, wire_type, pos = _read_tag(buf, pos)
@@ -131,7 +120,6 @@ def _is_gzip(path):
 
 
 def read_tfrecord(path):
-    """Yields serialized tf.train.Example byte strings from a TFRecord file."""
     opener = gzip.open if _is_gzip(path) else open
     with opener(path, "rb") as f:
         data = f.read()
@@ -139,13 +127,12 @@ def read_tfrecord(path):
     pos, n = 0, len(data)
     while pos < n:
         length = struct.unpack("<Q", data[pos:pos + 8])[0]
-        pos += 8 + 4  # length + masked_crc32_of_length (unchecked)
+        pos += 8 + 4
         record = data[pos:pos + length]
-        pos += length + 4  # data + masked_crc32_of_data (unchecked)
+        pos += length + 4
         yield record
 
 
 def iterate_examples(path):
-    """Yields {feature_name: np.ndarray} dicts for every Example in a shard."""
     for raw in read_tfrecord(path):
         yield parse_example(raw)

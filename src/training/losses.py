@@ -1,7 +1,3 @@
-"""CombinedLoss: BCE (with POS_WEIGHT) + soft Dice, both restricted to
-non-uncertain pixels -- targets are {-1, 0, 1} with -1 excluded from loss
-and every metric unless data.uncertain_as_background folds it into 0."""
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -10,12 +6,12 @@ from .. import config
 
 
 class CombinedLoss(nn.Module):
-    def __init__(self, pos_weight=None, bce_weight=None, dice_weight=None, smooth=1.0):
+    def __init__(self):
         super().__init__()
-        self.pos_weight = pos_weight if pos_weight is not None else config.POS_WEIGHT
-        self.bce_weight = bce_weight if bce_weight is not None else config.BCE_WEIGHT
-        self.dice_weight = dice_weight if dice_weight is not None else config.DICE_WEIGHT
-        self.smooth = smooth
+        self.pos_weight = config.POS_WEIGHT
+        self.bce_weight = config.BCE_WEIGHT
+        self.dice_weight = config.DICE_WEIGHT
+        self.smooth = 1.0
 
     def forward(self, logits, targets):
         valid = (targets != -1).float()
